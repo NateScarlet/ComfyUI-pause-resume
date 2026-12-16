@@ -23,6 +23,7 @@ from .infrastructure.in_memory.event_bus import InMemoryEventBus
 from .infrastructure.comfyui.dispatcher import ComfyUIJobDispatcher
 from .application.facade import AppFacade
 from .presentation.handlers import GatewayHandlers
+from .presentation.client_id_registry import ClientIdRegistry
 from .presentation.status_fanout import StatusFanout
 from .presentation.routes import setup_routes
 from .shared.events import StateChangedEvent, StatusChangedEvent
@@ -162,6 +163,10 @@ async def main() -> None:
         loop=loop,
     )
 
+    # WS 连接的有效 clientId 登记表：撞 id 的重叠连接改写为唯一 id，避免下游
+    # 旧连接的收尾把新连接的登记一起删掉
+    client_id_registry = ClientIdRegistry()
+
     # 13. 绑定信号量
     exit_event = asyncio.Event()
 
@@ -204,6 +209,7 @@ async def main() -> None:
         fanout=status_fanout,
         event_bus=event_bus,
         startup_wait_sec=config.startup_wait_sec,
+        client_id_registry=client_id_registry,
     )
     setup_routes(app, handlers)
 

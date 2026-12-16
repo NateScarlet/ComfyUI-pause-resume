@@ -4,9 +4,10 @@ import traceback
 import asyncio
 import time
 from pathlib import Path
+from urllib.parse import urlencode
 import aiohttp
 from aiohttp import web
-from typing import List, Set, Union, cast, Dict, Any
+from typing import List, Optional, Set, Union, cast, Dict, Any
 
 from gateway.shared.utils import raw_json_dumps
 from gateway.shared.interfaces import (
@@ -17,6 +18,7 @@ from gateway.shared.models import DownstreamState, JobStatus, JobFilters
 from gateway.shared.events import DownstreamStateChanged
 from gateway.shared.exceptions import GatewayError, JobNotFoundError
 from gateway.application.facade import AppFacade
+from gateway.presentation.client_id_registry import ClientIdRegistry
 from gateway.presentation.formatters import format_job_summary, format_job_detail
 from gateway.presentation.status_fanout import StatusFanout
 
@@ -43,12 +45,14 @@ class GatewayHandlers:
         fanout: StatusFanout,
         event_bus: EventBus,
         startup_wait_sec: float,
+        client_id_registry: ClientIdRegistry,
         sse_keepalive_sec: float = _DEFAULT_SSE_KEEPALIVE_SEC,
     ):
         self._app = app
         self._downstream_service = downstream_service
         self._fanout = fanout
         self._event_bus = event_bus
+        self._client_id_registry = client_id_registry
         # 下游未就绪时，代理 API 请求等待其就绪的最长秒数
         self._startup_wait_sec = startup_wait_sec
         # SSE 连接空闲多久写一次保活注释帧；0 或负值会让等待立即超时并空转
@@ -224,8 +228,7 @@ class GatewayHandlers:
 
         # 3. WebSocket 代理连接并拦截 status 推送
         if request.headers.get("Upgrade", "").lower() == "websocket":
-            downstream_url = self._build_downstream_url(request)
-            return await self._handle_ws_proxy(request, downstream_url)
+            return await self._handle_ws_proxy(request)
 
         self._app.report_activity()
 
@@ -294,9 +297,24 @@ class GatewayHandlers:
             finally:
                 unsubscribe()
 
-    def _build_downstream_url(self, request: web.Request) -> str:
-        """构建下游 URL（仅用于代理转发，不含业务逻辑）。"""
-        return f"http://127.0.0.1:{self._downstream_service.downstream_port}{request.path_qs}"
+    def _build_downstream_url(
+        self, request: web.Request, client_id: Optional[str] = None
+    ) -> str:
+        """构建下游 URL（仅用于代理转发，不含业务逻辑）。
+
+        给出 client_id 时只替换查询串中的 clientId，其余参数语义不变
+        （查询串会被重新编码）。
+        """
+        path_qs = request.path_qs
+        if client_id is not None and request.query.get("clientId") != client_id:
+            query = urlencode(
+                [
+                    (key, client_id if key == "clientId" else value)
+                    for key, value in request.query.items()
+                ]
+            )
+            path_qs = f"{request.path}?{query}" if query else request.path
+        return f"http://127.0.0.1:{self._downstream_service.downstream_port}{path_qs}"
 
     async def _handle_prompt_submission(self, request: web.Request) -> web.Response:
         """拦截 POST /prompt，将任务加入网关队列。"""
@@ -521,35 +539,58 @@ class GatewayHandlers:
         return web.Response(status=200)
 
     async def _handle_ws_proxy(
-        self, request: web.Request, downstream_url: str
+        self, request: web.Request
     ) -> Union[web.WebSocketResponse, web.Response]:
         """WebSocket 代理，拦截 status 消息注入 queue_remaining。
 
-        收尾契约：返回前两侧连接均已结束，浏览器侧 WebSocketResponse 已被 close。
+        收尾契约：返回前两侧连接均已结束、浏览器侧 WebSocketResponse 已被 close、
+        本次占用的有效 clientId 已释放（下游连不上等失败路径同样释放）。
         下游连不上时在升级浏览器连接之前快速失败，避免接住浏览器连接后静默丢弃。
         """
-        async with aiohttp.ClientSession() as session:
-            try:
-                ws_client = await session.ws_connect(downstream_url)
-            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-                logger.error(f"WebSocket 下游连接失败: {e}")
-                return web.Response(
-                    status=503, text="Service Unavailable: Downstream WS unavailable"
-                )
+        effective_client_id = self._acquire_client_id(request)
+        try:
+            downstream_url = self._build_downstream_url(
+                request, client_id=effective_client_id
+            )
+            async with aiohttp.ClientSession() as session:
+                try:
+                    ws_client = await session.ws_connect(downstream_url)
+                except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                    logger.error(f"WebSocket 下游连接失败: {e}")
+                    return web.Response(
+                        status=503,
+                        text="Service Unavailable: Downstream WS unavailable",
+                    )
 
-            ws_server = web.WebSocketResponse()
-            await ws_server.prepare(request)
-            self._fanout.add_ws_client(ws_server)
+                ws_server = web.WebSocketResponse()
+                await ws_server.prepare(request)
+                self._fanout.add_ws_client(ws_server)
 
-            # 连接建立即计一次活动，连接存活期间不重复计数（挂着不等于在用）
-            self._app.report_activity()
+                # 连接建立即计一次活动，连接存活期间不重复计数（挂着不等于在用）
+                self._app.report_activity()
 
-            try:
-                await self._forward_ws_pair(ws_server, ws_client)
-            finally:
-                self._fanout.discard_ws_client(ws_server)
-                await self._close_ws_pair(ws_server, ws_client)
-            return ws_server
+                try:
+                    await self._forward_ws_pair(ws_server, ws_client)
+                finally:
+                    self._fanout.discard_ws_client(ws_server)
+                    await self._close_ws_pair(ws_server, ws_client)
+                return ws_server
+        finally:
+            if effective_client_id is not None:
+                self._client_id_registry.release(effective_client_id)
+
+    def _acquire_client_id(self, request: web.Request) -> Optional[str]:
+        """为 ws 连接登记有效 clientId；未携带 clientId 时返回 None，由下游自行生成。"""
+        requested_client_id = request.query.get("clientId")
+        if requested_client_id is None:
+            return None
+        effective_client_id = self._client_id_registry.acquire(requested_client_id)
+        if effective_client_id != requested_client_id:
+            logger.warning(
+                f"WebSocket clientId 冲突：{requested_client_id} 已被占用，"
+                f"本次连接改用 {effective_client_id}"
+            )
+        return effective_client_id
 
     async def _forward_ws_pair(
         self,

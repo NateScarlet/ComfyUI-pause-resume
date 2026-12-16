@@ -4,11 +4,13 @@ import threading
 import unittest
 from contextlib import suppress
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
+from gateway.presentation.client_id_registry import ClientIdRegistry
 from gateway.presentation.handlers import (
     GatewayHandlers,
     _EXT_JS_URL,
@@ -125,16 +127,21 @@ class _ScriptedWebSocket:
     队列元素可以是消息、`_EOF`（模拟对端正常 EOF）或异常实例（模拟异常断开）。
     """
 
-    def __init__(self, messages=()):
+    def __init__(self, messages=(), on_close=None):
         self._inbox: asyncio.Queue = asyncio.Queue()
         for msg in messages:
             self._inbox.put_nowait(msg)
+        self._on_close = on_close
         self.closed = False
         self.close_attempts = 0
         self.sent_text = []
         self.sent_bytes = []
         self.pings = 0
         self.pongs = 0
+
+    def feed(self, item):
+        """向脚本队列追加消息、`_EOF` 或异常，供运行中的连接使用。"""
+        self._inbox.put_nowait(item)
 
     async def prepare(self, request):
         return None
@@ -156,6 +163,8 @@ class _ScriptedWebSocket:
         if self.closed:
             return False
         self.closed = True
+        if self._on_close is not None:
+            self._on_close()
         return True
 
     def __aiter__(self):
@@ -197,6 +206,50 @@ class _FailingClientSession:
 
     async def ws_connect(self, url):
         raise aiohttp.ClientError("downstream unavailable")
+
+
+class _DownstreamSocketTable:
+    """模拟下游 PromptServer 的 ws 连接表。
+
+    按 sid 登记连接：新连接到达时先移除同 id 的旧登记（并不关闭旧连接），旧连接
+    结束时无条件 pop 自己的 sid，复现 Comfy-Org/ComfyUI#16010 的竞态语义。
+    """
+
+    def __init__(self):
+        self.sockets = {}
+        self.sids = []
+        self.connected_urls = []
+
+    async def connect(self, url):
+        self.connected_urls.append(url)
+        sid = parse_qs(urlparse(url).query).get("clientId", [None])[0]
+        if sid is None:
+            sid = f"generated-{len(self.sids)}"
+        self.sockets.pop(sid, None)
+        ws = _ScriptedWebSocket(on_close=lambda: self.sockets.pop(sid, None))
+        self.sockets[sid] = ws
+        self.sids.append(sid)
+        return ws
+
+    def send_directed(self, sid, data):
+        """模拟下游向指定 sid 的连接定向投递一条文本消息。"""
+        self.sockets[sid].feed(_WsMsg(aiohttp.WSMsgType.TEXT, data))
+
+
+class _TableClientSession:
+    """测试用 HTTP 会话：把 ws_connect 接到模拟下游连接表。"""
+
+    def __init__(self, table):
+        self._table = table
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def ws_connect(self, url):
+        return await self._table.connect(url)
 
 
 class _FakeSseResponse:
@@ -250,6 +303,7 @@ class TestGatewayHandlersProxyReadiness(unittest.TestCase):
             fanout=fanout,
             event_bus=bus,
             startup_wait_sec=wait_sec,
+            client_id_registry=ClientIdRegistry(),
         )
         return handlers, app, downstream, bus, state
 
@@ -417,6 +471,7 @@ class TestGatewayHandlersState(unittest.TestCase):
                 fanout=fanout,
                 event_bus=bus,
                 startup_wait_sec=0.05,
+                client_id_registry=ClientIdRegistry(),
             )
             resp = await handlers.handle_state(
                 make_mocked_request("GET", "/state")
@@ -458,6 +513,7 @@ class TestGatewayHandlersActivity(unittest.TestCase):
             fanout=fanout,
             event_bus=bus,
             startup_wait_sec=0.05,
+            client_id_registry=ClientIdRegistry(),
         )
         return handlers, app
 
@@ -601,6 +657,7 @@ class TestGatewayHandlersWsProxyLifecycle(unittest.TestCase):
             fanout=fanout,
             event_bus=bus,
             startup_wait_sec=0.05,
+            client_id_registry=ClientIdRegistry(),
         )
 
     def _assert_no_pending_forward_tasks(self):
@@ -733,6 +790,174 @@ class TestGatewayHandlersWsProxyLifecycle(unittest.TestCase):
         asyncio.run(scenario())
 
 
+class TestGatewayHandlersClientIdCollision(unittest.TestCase):
+    """同一 clientId 的重叠 ws 连接：撞 id 的新连接改写为唯一 id（#31）。"""
+
+    def _make_handlers(self, registry=None):
+        app = MagicMock()
+        app.get_state.handle = MagicMock(
+            return_value=GatewayState(
+                paused=False,
+                allow_idle_shutdown=False,
+                downstream_state=DownstreamState.READY,
+            )
+        )
+        downstream = MagicMock(spec=DownstreamClient)
+        downstream.downstream_port = 8188
+        bus = _SyncEventBus()
+        fanout, _ = make_fanout(app, bus)
+        if registry is None:
+            registry = ClientIdRegistry()
+        handlers = GatewayHandlers(
+            app=app,
+            downstream_service=downstream,
+            fanout=fanout,
+            event_bus=bus,
+            startup_wait_sec=0.05,
+            client_id_registry=registry,
+        )
+        return handlers, registry
+
+    @staticmethod
+    async def _wait_until(predicate, timeout=1.0):
+        """轮询等待条件成立，避免依赖固定睡眠时长。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not predicate():
+            if loop.time() > deadline:
+                raise AssertionError("等待条件超时")
+            await asyncio.sleep(0.005)
+
+    @staticmethod
+    def _ws_request(query="clientId=shared"):
+        return make_mocked_request(
+            "GET", f"/ws?{query}", headers={"Upgrade": "websocket"}
+        )
+
+    def test_ws_without_conflict_keeps_client_id_and_other_params(self):
+        """无冲突时原样转发 clientId，其他查询参数不受影响。"""
+
+        async def scenario() -> None:
+            handlers, _ = self._make_handlers()
+            table = _DownstreamSocketTable()
+            browser = _ScriptedWebSocket()
+            with (
+                patch("aiohttp.ClientSession", lambda: _TableClientSession(table)),
+                patch("aiohttp.web.WebSocketResponse", lambda: browser),
+            ):
+                task = asyncio.create_task(
+                    handlers.proxy_handler(self._ws_request("clientId=alpha&foo=bar"))
+                )
+                await self._wait_until(lambda: len(table.sockets) == 1)
+                browser.feed(_EOF)
+                await asyncio.wait_for(task, timeout=1)
+
+            self.assertEqual(table.sids, ["alpha"])
+            self.assertEqual(
+                parse_qs(urlparse(table.connected_urls[0]).query),
+                {"clientId": ["alpha"], "foo": ["bar"]},
+            )
+
+        asyncio.run(scenario())
+
+    def test_overlapping_reconnect_keeps_new_connection_registered(self):
+        """同一 clientId 的两条重叠连接：旧连接关闭后，新连接仍能收到定向消息。"""
+
+        async def scenario() -> None:
+            handlers, _ = self._make_handlers()
+            table = _DownstreamSocketTable()
+            browser_a = _ScriptedWebSocket()
+            browser_b = _ScriptedWebSocket()
+            browsers = iter([browser_a, browser_b])
+            with (
+                patch("aiohttp.ClientSession", lambda: _TableClientSession(table)),
+                patch("aiohttp.web.WebSocketResponse", lambda: next(browsers)),
+            ):
+                task_a = asyncio.create_task(
+                    handlers.proxy_handler(self._ws_request())
+                )
+                await self._wait_until(lambda: len(table.sockets) == 1)
+
+                task_b = asyncio.create_task(
+                    handlers.proxy_handler(self._ws_request())
+                )
+                await self._wait_until(lambda: len(table.sids) == 2)
+
+                sid_a, sid_b = table.sids
+                self.assertEqual(sid_a, "shared")
+                self.assertNotEqual(sid_b, "shared")
+
+                # 旧连接关闭：它的 handler 会无条件 pop 自己的登记
+                browser_a.feed(_EOF)
+                await asyncio.wait_for(task_a, timeout=1)
+
+                self.assertIn(sid_b, table.sockets)
+                table.send_directed(sid_b, "directed-ping")
+                await self._wait_until(
+                    lambda: browser_b.sent_text == ["directed-ping"]
+                )
+
+                browser_b.feed(_EOF)
+                await asyncio.wait_for(task_b, timeout=1)
+
+        asyncio.run(scenario())
+
+    def test_rewrite_is_logged_with_original_and_effective_id(self):
+        """发生改写时日志同时包含原 id 与有效 id。"""
+
+        async def scenario() -> None:
+            handlers, _ = self._make_handlers()
+            table = _DownstreamSocketTable()
+            browser_a = _ScriptedWebSocket()
+            browser_b = _ScriptedWebSocket()
+            browsers = iter([browser_a, browser_b])
+            with (
+                patch("aiohttp.ClientSession", lambda: _TableClientSession(table)),
+                patch("aiohttp.web.WebSocketResponse", lambda: next(browsers)),
+                self.assertLogs(
+                    "gateway.presentation.handlers", level="WARNING"
+                ) as logs,
+            ):
+                task_a = asyncio.create_task(
+                    handlers.proxy_handler(self._ws_request())
+                )
+                await self._wait_until(lambda: len(table.sockets) == 1)
+
+                task_b = asyncio.create_task(
+                    handlers.proxy_handler(self._ws_request())
+                )
+                await self._wait_until(lambda: len(table.sids) == 2)
+
+                browser_a.feed(_EOF)
+                browser_b.feed(_EOF)
+                await asyncio.wait_for(task_a, timeout=1)
+                await asyncio.wait_for(task_b, timeout=1)
+
+            sid_a, sid_b = table.sids
+            log_text = "\n".join(logs.output)
+            self.assertIn(sid_a, log_text)
+            self.assertIn(sid_b, log_text)
+
+        asyncio.run(scenario())
+
+    def test_downstream_failure_releases_client_id(self):
+        """下游连接失败时同样释放已占用的 id，后续连接可继续使用。"""
+
+        async def scenario() -> None:
+            registry = ClientIdRegistry()
+            handlers, _ = self._make_handlers(registry)
+            with patch("aiohttp.ClientSession", _FailingClientSession):
+                resp = await asyncio.wait_for(
+                    handlers.proxy_handler(self._ws_request("clientId=alpha")),
+                    timeout=1,
+                )
+
+            self.assertEqual(resp.status, 503)
+            self.assertEqual(registry.acquire("alpha"), "alpha")
+
+        asyncio.run(scenario())
+
+
 class TestGatewayHandlersWsStatusRewrite(unittest.TestCase):
     """WS 代理改写下游 status 帧时使用 fanout 的实时计数（#28）。"""
 
@@ -758,6 +983,7 @@ class TestGatewayHandlersWsStatusRewrite(unittest.TestCase):
                 fanout=fanout,
                 event_bus=bus,
                 startup_wait_sec=0.05,
+                client_id_registry=ClientIdRegistry(),
             )
 
             stale_frame = json.dumps(
@@ -807,6 +1033,7 @@ class TestGatewayHandlersRestart(unittest.TestCase):
             fanout=fanout,
             event_bus=bus,
             startup_wait_sec=0.05,
+            client_id_registry=ClientIdRegistry(),
         )
         return handlers, app
 
@@ -860,6 +1087,7 @@ class TestGatewayHandlersSse(unittest.TestCase):
             fanout=fanout,
             event_bus=bus,
             startup_wait_sec=0.05,
+            client_id_registry=ClientIdRegistry(),
         )
         return handlers, app, bus, reader
 
@@ -1066,6 +1294,7 @@ class TestGatewayHandlersSseKeepalive(unittest.TestCase):
             fanout=fanout,
             event_bus=bus,
             startup_wait_sec=0.05,
+            client_id_registry=ClientIdRegistry(),
             sse_keepalive_sec=keepalive_sec,
         )
         return handlers, bus

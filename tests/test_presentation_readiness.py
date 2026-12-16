@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp.test_utils import make_mocked_request
 
+from gateway.presentation.client_id_registry import ClientIdRegistry
 from gateway.presentation.handlers import GatewayHandlers
 from gateway.shared.events import (
     DownstreamReadyChangedEvent,
@@ -51,6 +52,7 @@ def _make_handlers(state: DownstreamState, wait_sec: float = 0.05):
         fanout=fanout,
         event_bus=bus,
         startup_wait_sec=wait_sec,
+        client_id_registry=ClientIdRegistry(),
     )
     return handlers, app, downstream, bus
 
